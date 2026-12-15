@@ -1,0 +1,5 @@
+fastapi[standard]>=0.165
+numpy>=2
+pandas
+pyarrow
+lightgbm

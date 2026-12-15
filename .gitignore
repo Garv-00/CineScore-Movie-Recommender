@@ -1,8 +1,14 @@
 # Secrets and environments
 .env
+.env.*
 *.pem
 .venv/
 venv/
+
+# Frontend build & dependencies
+node_modules/
+dist/
+.vercel/
 
 # Project folders not needed in the repo
 /cinescore-professional/

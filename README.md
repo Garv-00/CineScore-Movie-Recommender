@@ -1,166 +1,128 @@
 # CineScore
 
-A learning-to-rank movie recommender trained on **18M interactions**. Type a movie name, get ten similar ones back, ranked by a LightGBM LambdaMART model that scores **NDCG@10 = 0.8366** on a leakage-free evaluation.
+**Live App:** [cinescore-mu.vercel.app](https://cinescore-mu.vercel.app)
 
-| | |
-|---|---|
-| Model | LightGBM LambdaMART ranker |
-| Candidate sources | Semantic embeddings, TF-IDF, collaborative filtering |
-| Training data | ~18M interactions (KION + MovieLens) |
-| Catalog | 9,964 movies (TMDB metadata) |
-| NDCG@10 | **0.8366** |
-| Response time | ~200-500 ms per recommendation |
+CineScore is a learning-to-rank movie recommender built on **~18M viewing interactions** and **9,964 TMDB-enriched movies**. Type any movie (with instant 0 ms autocomplete and typo tolerance) to get top-k recommendations scored by **7 item-to-item retrievers**, a **28-feature IPS-debiased LightGBM LambdaMART ranker**, and **MMR diversity re-ranking** — complete with plain-language reason badges, an interactive pipeline view, and a 2D PCA Candidate Web.
 
-## What it does
+---
 
-- Search by movie name, no IDs needed. "Iron Man", "ironman" and "IRON MAN" all resolve to the same movie.
-- Returns the top-k similar movies with similarity scores.
-- Interactive CLI with `rec`, `info`, `search`, `help` and `quit`.
+## Architecture & Recommender Pipeline
 
-## The problem
-
-Given one movie a person likes, which movies should they see next? Plain genre matching gives repetitive results, and pure collaborative filtering struggles with movies that have few ratings. CineScore combines what a movie is about, its keywords and what similar viewers watched, then lets a learned ranker decide the final order.
-
-## How it works
-
-```
-movie name -> name resolution -> 3 candidate retrievers -> merged pool -> LambdaMART ranker -> top-k
+```mermaid
+flowchart LR
+    Q["Search Input<br/>(0ms Local + Fuzzy API)"] --> R1["Semantic<br/>(Sentence Embeddings)"]
+    Q --> R2["TF-IDF + Entity<br/>(Keywords & Cast/Crew)"]
+    Q --> R3["BM25<br/>(Full Plot Text)"]
+    Q --> R4["Collaborative<br/>(KION + MovieLens + EASE)"]
+    R1 & R2 & R3 & R4 --> P["Merged Candidate Pool<br/>(No Popularity Injection)"]
+    P --> L["Debiased LambdaMART<br/>(28 Pairwise Features + CF Damping)"]
+    L --> M["MMR Re-Ranking<br/>(lambda = 0.85)"]
+    M --> O["Top-K Picks + Reason Badges<br/>& Candidate Web"]
 ```
 
-1. **Name resolution.** The typed name is normalized so spelling and casing variations hit the same movie.
-2. **Candidate generation.** Three retrievers each pull a pool of movies, so the ranker sees a wide and varied set:
-   - **Semantic similarity** on sentence embeddings of each movie's text. Movies with similar plots land close together even when they share no keywords.
-   - **TF-IDF** keyword matching, which catches exact term overlap that embeddings can miss.
-   - **Collaborative filtering** from the interaction data, which captures what the same people actually watch.
-3. **Ranking.** A LightGBM LambdaMART model scores and reorders the merged pool. LambdaMART optimizes ranking order directly (NDCG), which is what matters for a top-k list, rather than predicting ratings.
-4. **Output.** The top-k movies come back with similarity scores.
+### What's Inside
+- **7 Retrievers across 4 UI Sources:** `semantic` (sentence-embedding cosine), `tfidf` + `entity` (keyword/metadata overlap), `bm25` (length-normalized plot match), and `collaborative` (`cf_kion`, `cf_ml`, `cf_ease`). No global popularity list is injected.
+- **28 Pairwise Features:** Retriever scores, content-vs-CF source counts (`n_content_sources`, `n_cf_sources`, `cf_only`), Reciprocal Rank Fusion (`rrf`, `content_rrf`), dense story `cosine`, MovieLens Genome `tag_cosine`, franchise `title_sim`, studio/cast/director/keyword/genre overlap, and temporal/runtime proximity.
+- **Triple Debiasing:**
+  1. Balanced dual-database training (**50,000** train / **10,000** valid / **10,000** test groups split 50/50 between KION and MovieLens).
+  2. Raw-count Inverse Propensity Scoring (`IPS = 1 / count^0.75`) per database.
+  3. Zero candidate-only popularity/vote features (prevents item-ID fingerprinting) + pure-CF content-grounding damping.
+- **Interactive UI:** Instant client-side search over all 9,964 titles, random seed movie on load, React Flow pipeline inspector, and a 2D PCA embedding map with MovieLens Genome tag heatmaps.
 
-### Why this design
+---
 
-- Three retrievers cover each other's blind spots: content (embeddings), vocabulary (TF-IDF) and behavior (collaborative).
-- A learned ranker on top weighs those signals against each other instead of relying on hand-tuned weights.
-- Training for NDCG puts the best matches at the top of the list, where users actually look.
+## Data Sources
 
-## Data
+| Dataset | Role | Size | Source |
+|---|---|---:|---|
+| **MovieLens** | User ratings & tag genome (`genome-scores`) | ~17.5M interactions | [grouplens.org/datasets/movielens](https://grouplens.org/datasets/movielens/) |
+| **KION** | Streaming viewing history | ~480K interactions | [github.com/irsafilo/KION_DATASET](https://github.com/irsafilo/KION_DATASET) ([arXiv:2209.00325](https://arxiv.org/abs/2209.00325)) |
+| **TMDB** | Base catalog enriched via API (cast, crew, budget, revenue) | 9,964 movies | [Kaggle TMDB 10000](https://www.kaggle.com/datasets/gazu468/tmdb-10000-movies-dataset) + [TMDB API](https://developer.themoviedb.org/) |
 
-| Source | What it is | Used for | Size |
-|--------|-----------|----------|-----:|
-| KION | Viewing interactions from a streaming service | Training interactions | ~480K |
-| MovieLens | User-movie ratings | Training interactions | ~17.5M |
-| TMDB | 10,000-movie dataset, enriched through the TMDB API with budget, revenue, cast, crew and more | Movie catalog and text for embeddings | 9,964 movies |
+---
 
-Total: about **18M interactions** over a catalog of **9,964 movies**.
+## Validation & Debiasing Benchmarks
 
-How the pieces fit together:
+Evaluated on **10,000** held-out balanced user groups (`52.94%` pool recall@100) and **500** random seeds for beyond-accuracy diversity:
 
-1. **Catalog.** The TMDB 10,000 movies dataset from Kaggle is the base. Each movie was then enriched through the TMDB API with the details the list lacks (budget, revenue, cast, crew and similar fields), giving a final catalog of 9,964 movies. Everything else is matched back to it.
-2. **Interactions.** KION and MovieLens were cleaned, mapped onto the catalog and split into train files (`kion_train.csv`, `movielens_train.csv`).
-3. **Text embeddings.** Each movie's text is turned into a vector with a sentence embedding model and saved as `tmdb_embeddings.npy`.
-4. **Keywords.** TF-IDF is built over the same movie text.
-5. **Collaborative signal.** Co-viewing patterns across the 18M interactions show which movies the same people watch.
+```mermaid
+xychart-beta
+    title "Catalog Coverage @10 (%) vs Genre Alignment (x100) across 500 Seeds"
+    x-axis ["LambdaMART (46 trees)", "EASE Only", "Collab Only"]
+    y-axis "Score (%)" 0 --> 50
+    bar [36.78, 31.29, 29.36]
+    bar [42.59, 38.70, 37.91]
+```
 
-Raw data, models and logs are not in this repo (too big, and they are in `.gitignore`).
+| Model | IPS NDCG@10 | IPS Recall@10 | Catalog Coverage@10 | Max Item Share@10 | Genre Jaccard@10 |
+|---|---:|---:|---:|---:|---:|
+| **LambdaMART (28 features)** | `0.0868` | `0.1500` | **36.78%** (3,665 movies) | **0.0018** | **0.4259** |
+| **EASE only** (`cf_ease`) | **0.0893** | **0.1565** | 31.29% (3,118 movies) | 0.0026 | 0.3870 |
+| **Collab only** | 0.0806 | 0.1524 | 29.36% (2,925 movies) | 0.0106 | 0.3791 |
+| **Semantic only** | 0.0347 | 0.0538 | — | — | — |
 
-## Training and evaluation
+- **What LambdaMART buys:** **+17.5% to +25.3%** broader catalog coverage than pure CF, **5.9× lower** single-item concentration than `collab_only`, higher genre coherence, and graceful fallback for sparse-CF titles.
+- **Franchise sanity checks (top-10 hits):** *Iron Man* (`3/3`), *Toy Story* (`3/3`), *The Dark Knight* (`2/2`), *The Nun* (`2/3`).
 
-- Model: LightGBM LambdaMART (`01_train_final_model.py`).
-- Metric: NDCG@10.
-- The final model was retrained after removing train/test leakage, so the score reflects data the model had not seen.
+---
 
-| Metric | Value |
-|--------|------:|
-| NDCG@10 | **0.8366** |
+## Run & Train Locally
 
-Details of the train/validation split are in `cinescore_final_metadata.json`.
-
-## Setup and importing the files
-
-Data and trained models are too large for Git, so they are not in the repo. Clone the code, install the dependencies, then drop the files into the folders below.
-
-**1. Clone and install**
+### 1. Prerequisites & Install
+- **Python 3.13+** (`uv` or `pip`) and **Node.js 20.19+**
 
 ```bash
 git clone https://github.com/Garv-00/-CineScore-TMDB_Based_Movie_Recommender.git
 cd -CineScore-TMDB_Based_Movie_Recommender
+
+# Python dependencies (uv or pip)
 uv sync
+# or: pip install -r ui/backend/requirements.txt
+
+# Frontend dependencies
+cd ui/frontend && npm install
 ```
 
-No `uv`? Use `pip install lightgbm scikit-learn numpy pandas` instead.
+### 2. Place Data & Optional Training
+Large datasets and trained artifacts are excluded from Git. Place your processed catalog, embeddings, pair parquets, and `ranker.txt` under `ui/backend/data/` (or set `CINESCORE_DATA_DIR`).
 
-**2. Place the data files**
-
-```
-recommender_system/
-├── scripts/                     <- already in the repo
-│   ├── 01_train_final_model.py
-│   ├── 02_recommend.py
-│   └── 03_interactive.py
-├── model/
-│   ├── cinescore_final.txt              <- trained LightGBM model
-│   ├── cinescore_final_metadata.json
-│   └── tmdb_embeddings.npy              <- movie embeddings
-└── data/
-    └── processed/
-        ├── tmdb_catalog.csv
-        ├── kion_train.csv
-        └── movielens_train.csv
-```
-
-- **Have the trained model files?** Copy the three files into `recommender_system/model/` and go straight to the next section.
-- **Starting from raw data?** Download the datasets below, process them into the three CSVs above in `recommender_system/data/processed/`, then train the model.
-
-| Dataset | Where to get it |
-|---------|-----------------|
-| MovieLens | [grouplens.org/datasets/movielens](https://grouplens.org/datasets/movielens/) (the 25M version is about 250 MB and includes the tag genome files) |
-| KION | [github.com/irsafilo/KION_DATASET](https://github.com/irsafilo/KION_DATASET) (MTS Kion dataset, described in [arXiv 2209.00325](https://arxiv.org/abs/2209.00325)) |
-| TMDB | [TMDB 10000 Movies Dataset](https://www.kaggle.com/datasets/gazu468/tmdb-10000-movies-dataset) on Kaggle as the base list, then enriched with budget, revenue, cast and crew through the [TMDB API](https://developer.themoviedb.org/) (free API key required) |
-
-Training command:
+To rebuild retriever pairs or retrain the ranker from processed data:
 
 ```bash
-python recommender_system/scripts/01_train_final_model.py
+cd ui/backend
+python build_pairs.py      # Builds semantic, TF-IDF, BM25, EASE & entity parquets
+python train_ranker.py     # Trains 28-feature LambdaMART & writes model/metrics.json
 ```
 
-Training writes the model, metadata and embeddings into `recommender_system/model/`.
-
-**3. Power BI report (optional)**
-
-Open `CineScore_Report.pbix` in Power BI Desktop. If it shows a data source error, go to Transform data, then Data source settings, and point each source to your local copy of the data.
-
-## Run it
+### 3. Start Locally
 
 ```bash
-python recommender_system/scripts/03_interactive.py
+# Terminal 1 — Backend API
+cd ui/backend
+uvicorn main:app --host 127.0.0.1 --port 8000
+
+# Terminal 2 — Frontend UI (proxies /api -> localhost:8000)
+cd ui/frontend
+npm run dev
 ```
 
-Then try:
+---
 
-```
-> rec Iron Man
-> info Inception
-> search The Matrix
-> quit
-```
+## Cloud Deployment (Vercel + AWS EC2)
 
-## Bonus: Power BI report
+To keep the recommender online 24/7 with zero cold-start sleep:
 
-The same data also feeds a six-page Power BI report built for stakeholders (Executive Hub, Audience Demographics, Financial Performance, Movie & Rating Analytics, Streaming & Engagement, Catalog & Content Insights). Every page filters by decade, genre and source. File: `CineScore_Report.pbix`.
+- **Backend (AWS EC2 `t3.micro`, Ubuntu + Elastic IP):**
+  - Compacted pair lookup tables into pre-baked NumPy arrays (`pairs_cache.npz`) and kept Genome tags in `float16`, reducing runtime memory to **~393–402 MiB RSS** (down from ~663 MiB peak).
+  - Packaged as an API-only Python 3.13 Docker container (with `libgomp1` for LightGBM), backed by a 1 GB swapfile and `--restart unless-stopped` on port `8001`.
+- **Frontend (Vercel):**
+  - React + Vite SPA deployed at **[cinescore-mu.vercel.app](https://cinescore-mu.vercel.app)** with Vercel rewrites proxying `/api/*` directly to the EC2 Elastic IP.
 
-It runs on a star schema centered on `dim_movies`, joined by `movie_key` to the metrics, crew, genre bridge, KION streaming and MovieLens genome tables, with `dim_date` driving the streaming timeline.
+---
 
-Headline findings from the merged dataset of 43,414 titles:
+## Bonus: Power BI Report
 
-- **Box office:** $677.9B on $224.1B of budget, for $453.7B net profit. Family (ROI 1.93) and Animation (1.86) return the most per dollar.
-- **Franchises:** franchise films earned about 0.29T net profit against 0.16T for standalone films.
-- **Audience:** 567.6K active streamers, most concentrated in ages 25-34 and the $20k-$40k income bracket.
-- **Engagement:** series make up 56.75% of streaming hours and films 43.25%, with a 109-minute average watch duration.
-- **Ratings:** TMDB (6.70) and MovieLens (6.67) averages differ by only 0.04, and 4,062 titles are rated in line by both.
-- **Longevity:** viewership half-life is about 21 years overall, but over 100 years for Family titles.
-
-## Stack
-
-Python, LightGBM, scikit-learn, NumPy, pandas, Power BI.
-
-## Repo notes
-
-Data, trained models and logs are not committed. You'll need to rebuild or supply those locally.
+The repository also includes a 6-page stakeholder dashboard (`CineScore_Report.pbix`) built on a star schema (`dim_movies`, `fact_movie_metrics`, crew/genre bridges, KION streaming, and MovieLens genome tables) across **43,414 titles**:
+- **$677.9B** total box office on **$224.1B** budget (**$453.7B** net profit; Family & Animation lead ROI at `1.93` and `1.86`).
+- **567.6K** active streamers (`56.75%` series vs. `43.25%` films; **109-minute** average watch duration).
+- **21-year** overall viewership half-life (exceeding **100 years** for Family titles).
